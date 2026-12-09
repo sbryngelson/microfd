@@ -49,7 +49,8 @@ static double weno5(double a,double b,double c,double d,double e){              
   double b0=13./12*(a-2*b+c)*(a-2*b+c)+.25*(a-4*b+3*c)*(a-4*b+3*c);
   double b1=13./12*(b-2*c+d)*(b-2*c+d)+.25*(b-d)*(b-d);
   double b2=13./12*(c-2*d+e)*(c-2*d+e)+.25*(3*c-4*d+e)*(3*c-4*d+e);
-  double t=fabs(b0-b2), w0=.1*(1+t/(b0+1e-16)), w1=.6*(1+t/(b1+1e-16)), w2=.3*(1+t/(b2+1e-16));
+  double t=fabs(b0-b2); b0+=1e-16; b1+=1e-16; b2+=1e-16;   // weights d_k (1 + t/b_k) scaled by b0 b1 b2: one FP64 division instead of four
+  double w0=.1*(b0+t)*b1*b2, w1=.6*(b1+t)*b0*b2, w2=.3*(b2+t)*b0*b1;
   return (w0*(2*a-7*b+11*c)+w1*(-b+5*c+2*d)+w2*(2*c+5*d-e))/(6*(w0+w1+w2));
 }
 static void hllc(const double*L,const double*R,double gam,double*f){           // HLLC with Davis wave speeds
@@ -71,11 +72,9 @@ static void prim(const double*q){                                        // cons
     w[c]=r; w[nc+c]=u; w[2*nc+c]=v; w[3*nc+c]=s; w[4*nc+c]=gm*(q[4*nc+c]-.5*r*(u*u+v*v+s*s)); }
 }
 
-static void face(int d){                                               // flux through the face c+1/2 normal to d, stored in F at cell c
-  LOCALS; const double gam=g.gamma, mu=g.mu, kap=mu*gam/((gam-1)*g.pr), h0=g.h[0],h1=g.h[1],h2=g.h[2]; const double*w=g.w; double*F=g.F+(size_t)d*NV*nc;
-  const int i0=NG-(d==0), j0=NG-(d==1), k0=NG-(d==2);
-  FOR3(i0,j0,k0,){
-    const long s=d==0?1:d==1?sx:sy, c=IDX(i,j,k); const int P[5]={0,1+d,1+(d+1)%3,1+(d+2)%3,4};   // face-normal frame
+#pragma omp declare target
+static inline __attribute__((always_inline)) void flux(const int d,const double*w,double*F,long c,long sx,long sy,size_t nc,double gam,double mu,double kap,double h0,double h1,double h2){
+    const long s=d==0?1:d==1?sx:sy; const int P[5]={0,1+d,1+(d+1)%3,1+(d+2)%3,4};   // face-normal frame
     double L[5],R[5],f[5];
     for(int v=0;v<5;v++){ const double*u=w+P[v]*nc+c; L[v]=weno5(u[-2*s],u[-s],u[0],u[s],u[2*s]); R[v]=weno5(u[3*s],u[2*s],u[s],u[0],u[-s]); }
     if(L[0]<=0||L[4]<=0) for(int v=0;v<5;v++) L[v]=w[P[v]*nc+c];        // positivity fallback: first order
@@ -91,14 +90,23 @@ static void face(int d){                                               // flux t
         f[1+m]-=tau; f[4]-=tau*.5*(w[(1+a)*nc+c]+w[(1+a)*nc+c+s]); }
     }
     for(int v=0;v<5;v++) F[P[v]*nc+c]=f[v];
-  }
+}
+#pragma omp end declare target
+static void face(int d){                                               // flux through the face c+1/2 normal to d, stored in F at cell c
+  LOCALS; const double gam=g.gamma, mu=g.mu, kap=mu*gam/((gam-1)*g.pr), h0=g.h[0],h1=g.h[1],h2=g.h[2]; const double*w=g.w; double*F=g.F+(size_t)d*NV*nc;
+  // one kernel per direction with d a literal, so the frame permutation and stencil stride fold to constants
+  if(d==0){ FOR3(NG-1,NG,NG,) flux(0,w,F,IDX(i,j,k),sx,sy,nc,gam,mu,kap,h0,h1,h2); }
+  else if(d==1){ FOR3(NG,NG-1,NG,) flux(1,w,F,IDX(i,j,k),sx,sy,nc,gam,mu,kap,h0,h1,h2); }
+  else { FOR3(NG,NG,NG-1,) flux(2,w,F,IDX(i,j,k),sx,sy,nc,gam,mu,kap,h0,h1,h2); }
 }
 
 static void update(double*out,double a,const double*qa,double b,const double*qb,double c){   // out = a qa + b qb - c div F; the divergence is fused in, so no rhs array
-  LOCALS; const double*F=g.F; const double h0=g.h[0],h1=g.h[1],h2=g.h[2]; const size_t m=NV*nc;
-  FOR3(NG,NG,NG,){ const long ci=IDX(i,j,k);
+  LOCALS; const double*F=g.F; double*w=g.w; const double h0=g.h[0],h1=g.h[1],h2=g.h[2], gm=g.gamma-1; const size_t m=NV*nc;
+  FOR3(NG,NG,NG,){ const long ci=IDX(i,j,k); double r[5];
     for(int v=0;v<5;v++){ const size_t o=v*nc+ci;
-      out[o]=a*qa[o]+b*qb[o]-c*((F[o]-F[o-1])/h0+(F[m+o]-F[m+o-sx])/h1+(F[2*m+o]-F[2*m+o-sy])/h2); } }
+      out[o]=r[v]=a*qa[o]+b*qb[o]-c*((F[o]-F[o-1])/h0+(F[m+o]-F[m+o-sx])/h1+(F[2*m+o]-F[2*m+o-sy])/h2); }
+    const double u=r[1]/r[0],v=r[2]/r[0],s=r[3]/r[0];                // primitives of the new state, so no separate prim pass over q
+    w[ci]=r[0]; w[nc+ci]=u; w[2*nc+ci]=v; w[3*nc+ci]=s; w[4*nc+ci]=gm*(r[4]-.5*r[0]*(u*u+v*v+s*s)); }
 }
 
 static double wavemax(void){                                             // max of sum_d (|u_d|+a)/h_d + 2 nu sum_d 1/h_d^2
@@ -132,6 +140,8 @@ static void halo(double*q){
   double *s0=g.sbuf[0],*s1=g.sbuf[1],*r0=g.rbuf[0],*r1=g.rbuf[1];
   for(int d=0;d<3;d++){ const size_t m=NV*NG*(g.nc/g.e[d]);
     slab(q,d,0,PACK,s0); slab(q,d,1,PACK,s1);
+    const int self=g.nb[d][0]==g.rank;   // periodic with one rank along d: the low slab is the high ghost and vice versa, all on the device
+    if(!self){
 #ifdef HOST_MPI
     #pragma omp target update from(s0[0:m],s1[0:m])
     exchange(d,m,s0,s1,r0,r1);
@@ -140,10 +150,11 @@ static void halo(double*q){
     #pragma omp target data use_device_ptr(s0,s1,r0,r1)
     exchange(d,m,s0,s1,r0,r1);
 #endif
-    for(int s=0;s<2;s++) g.nb[d][s]==MPI_PROC_NULL ? slab(q,d,s,g.bc[d]==1?WALL:OUTFLOW,0) : slab(q,d,s,UNPACK,g.rbuf[s]);
+    }
+    for(int s=0;s<2;s++) g.nb[d][s]==MPI_PROC_NULL ? slab(q,d,s,g.bc[d]==1?WALL:OUTFLOW,0) : slab(q,d,s,UNPACK,self?(s?s0:s1):g.rbuf[s]);
   }
 }
-static void rhs_eval(double*q){ halo(q); prim(q); for(int d=0;d<3;d++) face(d); }
+static void rhs_eval(void){ halo(g.w); for(int d=0;d<3;d++) face(d); }   // w = prim(q) in the interior, left there by update (or prim at a diagnostic)
 
 // ---- diagnostics and output
 static void diag(int step,double dt,double wall){                        // mean kinetic energy and enstrophy, ns per cell per step
@@ -222,9 +233,9 @@ int main(int argc,char**argv){
     { const int dd=step%g.ndiag==0||g.t>=g.tend, oo=g.nout&&(step%g.nout==0||g.t>=g.tend); if(dd||oo){ halo(g.q); prim(g.q); } if(dd){ diag(step,dt,(MPI_Wtime()-tl)/(step>ls?step-ls:1)); tl=MPI_Wtime(); ls=step; } if(oo) output(step); }
     if(g.t>=g.tend) break;
     dt=g.cfl/wavemax(); if(!(dt>0)) die("non-finite time step"); if(g.t+dt>g.tend) dt=g.tend-g.t;
-    rhs_eval(g.q);  update(g.q1,1,g.q,0,g.q,dt);                        // SSP-RK3, two registers
-    rhs_eval(g.q1); update(g.q1,.75,g.q,.25,g.q1,.25*dt);
-    rhs_eval(g.q1); update(g.q,1./3,g.q,2./3,g.q1,2./3*dt);
+    rhs_eval(); update(g.q1,1,g.q,0,g.q,dt);                        // SSP-RK3, two registers
+    rhs_eval(); update(g.q1,.75,g.q,.25,g.q1,.25*dt);
+    rhs_eval(); update(g.q,1./3,g.q,2./3,g.q1,2./3*dt);
     g.t+=dt; step++;
   }
   MPI_Finalize(); return 0;

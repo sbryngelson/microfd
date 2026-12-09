@@ -25,14 +25,17 @@ static double weno5(double a,double b,double c,double d,double e){ // WENO5-Z
   double b0=13./12*(a-2*b+c)*(a-2*b+c)+.25*(a-4*b+3*c)*(a-4*b+3*c);
   double b1=13./12*(b-2*c+d)*(b-2*c+d)+.25*(b-d)*(b-d);
   double b2=13./12*(c-2*d+e)*(c-2*d+e)+.25*(3*c-4*d+e)*(3*c-4*d+e);
-  double t=fabs(b0-b2), w0=.1*(1+t/(b0+1e-16)), w1=.6*(1+t/(b1+1e-16)), w2=.3*(1+t/(b2+1e-16));
+  double t=fabs(b0-b2); b0+=1e-16; b1+=1e-16; b2+=1e-16;      // weights scaled by b0 b1 b2: one division
+  double w0=.1*(b0+t)*b1*b2, w1=.6*(b1+t)*b0*b2, w2=.3*(b2+t)*b0*b1;
   return (w0*(2*a-7*b+11*c)+w1*(-b+5*c+2*d)+w2*(2*c+5*d-e))/(6*(w0+w1+w2));
 }
 static void update(double*out,double a,const double*qa,double b,const double*qb,double c){ // out = a qa + b qb - c div F
-  LOCALS; const double*F=g.F; const double h0=g.h[0],h1=g.h[1],h2=g.h[2]; const size_t m=NV*nc;
-  FOR3(NG,NG,NG,){ const long ci=IDX(i,j,k);
+  LOCALS; const double*F=g.F; double*w=g.w; const double h0=g.h[0],h1=g.h[1],h2=g.h[2], gm=g.gamma-1; const size_t m=NV*nc;
+  FOR3(NG,NG,NG,){ const long ci=IDX(i,j,k); double r[5];
     for(int v=0;v<5;v++){ const size_t o=v*nc+ci;
-      out[o]=a*qa[o]+b*qb[o]-c*((F[o]-F[o-1])/h0+(F[m+o]-F[m+o-sx])/h1+(F[2*m+o]-F[2*m+o-sy])/h2); } }
+      out[o]=r[v]=a*qa[o]+b*qb[o]-c*((F[o]-F[o-1])/h0+(F[m+o]-F[m+o-sx])/h1+(F[2*m+o]-F[2*m+o-sy])/h2); }
+    const double u=r[1]/r[0],v=r[2]/r[0],s=r[3]/r[0];       // primitives of the new state: no separate prim pass
+    w[ci]=r[0]; w[nc+ci]=u; w[2*nc+ci]=v; w[3*nc+ci]=s; w[4*nc+ci]=gm*(r[4]-.5*r[0]*(u*u+v*v+s*s)); }
 }
 ```
 
@@ -40,7 +43,7 @@ static void update(double*out,double a,const double*qa,double b,const double*qb,
 ```bash
 make                     # NVIDIA
 make amd ARCH=gfx90a     # AMD
-make pvc                 # Intel GPU Max
+make pvc                 # Intel GPU Max; on Aurora also export ZE_FLAT_DEVICE_HIERARCHY=FLAT (see below)
 make cpu                 # CPU
 mpirun -np 4 ./microfd case=tgv nx=256 ny=256 nz=256 tend=10 nout=500
 make test
@@ -67,6 +70,7 @@ Case: TGV. Double precision.
 | microfd | AMD | MI350X | 976^3 | 1.2 |
 | microfd | AMD | MI300X | 256^3 | 1.4 |
 | microfd | NVIDIA | H200 | 256^3 | 2.4 |
+| microfd | Intel | GPU Max 1550, 1 tile | 512^3 | 3.7 |
 | microfd | NVIDIA | A100 | 256^3 | 3.9 |
 | microfd | AMD | MI250X, 1 GCD | 592^3 | 4.5 |
 | microfd | AMD | MI210 | 576^3 | 4.6 |
@@ -76,6 +80,8 @@ Case: TGV. Double precision.
 | nekRS, incompressible, p7 | NVIDIA | A100 40GB | 2.5M | 17 |
 | JAX-Fluids 2.0, WENO5-Z + HLLC | NVIDIA | A100 | 8 * 320^3 | 58 |
 | PyFR 2.0.3, compressible, p7 tets | NVIDIA | GH200 | 13.9M elements (120 DoF/element) | 80/element |
+
+Intel GPU Max 1550 (Aurora): run one rank per tile with `ZE_FLAT_DEVICE_HIERARCHY=FLAT`. Aurora's default, `COMPOSITE`, splits every kernel over both tiles of a card (implicit scaling), which is slower than one tile.
 
 Published rows: Witherden et al. 2024 (6.0 GDoF/s per RHS evaluation, four per step assumed), Wilfong et al. 2024, Sathyanarayana et al. 2023, Min et al. 2023 (Table 1), Bezgin et al. 2024 (Table 9).
 
